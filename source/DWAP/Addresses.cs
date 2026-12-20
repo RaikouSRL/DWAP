@@ -49,6 +49,29 @@ namespace DWAP
         public static ulong InventoryAddonOneUnlocked = 0x001BDFD2; // Cards & Triggers ID 47, bit 7
         public static ulong InventoryAddonTwoUnlocked = 0x001BDFD3; // Cards & Triggers ID 48, bit 0
 
+        // Jump table entry for the chest routine's "inventory full" state, and
+        // the code addresses it can point at. See UpdateChests().
+        public static ulong ChestInventoryFullState = 0x001143A8;
+        public static int ChestCloseLidCode = unchecked((int)0x800AA960);
+        public static int ChestFinishCode = unchecked((int)0x800AA984);
+        // Same entry as written by an earlier version of this client
+        public static int ChestMarkTakenCode = unchecked((int)0x800AA928);
+
+        // What the player is currently doing; 14 = interacting with a chest
+        public static ulong PlayerActionMode = 0x00134C91;
+        public const byte PlayerActionChest = 14;
+
+        // Chests in the current map: 8 slots of 56 bytes
+        public static ulong ChestSlots = 0x00150F00;
+        public const int ChestSlotCount = 8;
+        public const int ChestSlotSize = 56;
+        public const int ChestLidAngle = 24;   // int, 0 = closed, -160 = open
+        public const int ChestTrigger = 48;    // ushort, "item taken" trigger ID
+        public const int ChestItem = 50;       // byte, 0xFF = slot unused
+        public const int ChestIsOpened = 51;   // byte, 1 = "already empty" when used
+        public const int ChestLidHalfOpenAngle = -80;
+        public static ulong TriggerStartAddress = 0x001BDFCD;
+
         public static ulong RecruitmentFunctionAddress = 0x00000000;
     }
 }

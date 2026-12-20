@@ -66,6 +66,14 @@ public partial class App : Application
     public static bool StatCapEnabled { get; set; }
     public static Randomiser RandomSettings { get; set; }
     private System.Timers.Timer _timer1 { get; set; } = new System.Timers.Timer(TimeSpan.FromSeconds(5));
+    // Chests need a much faster poll than _timer1: the player can open one and
+    // leave the map within a few seconds. Restarted at the end of each tick,
+    // so ticks never overlap.
+    private System.Timers.Timer _chestTimer { get; set; } = new System.Timers.Timer(TimeSpan.FromMilliseconds(200)) { AutoReset = false };
+    private bool _chestErrorLogged = false;
+    // Chest trigger ID -> location ID
+    private Dictionary<int, long> _chestLocationIds = new Dictionary<int, long>();
+    private readonly HashSet<long> _openedChestLocationIds = new HashSet<long>();
     private static readonly object _lockObject = new object();
     private bool _fastDrimogemon = false;
     private bool _easyMonochromon = false;
@@ -113,6 +121,7 @@ public partial class App : Application
         Context = new MainWindowViewModel("0.6.4");
         Context.ClientVersion = Assembly.GetEntryAssembly().GetName().Version.ToString();
         _timer1.Elapsed += TimerTick;
+        _chestTimer.Elapsed += ChestTimerTick;
         Context.ConnectClicked += Context_ConnectClicked;
         Context.CommandReceived += (e, a) =>
         {
@@ -587,6 +596,98 @@ public partial class App : Application
             context, ex.GetType().FullName, ex.Message, ex.StackTrace);
     }
 
+    private void ChestTimerTick(object? sender, ElapsedEventArgs e)
+    {
+        try
+        {
+            UpdateChests();
+            _chestErrorLogged = false;
+        }
+        catch (Exception ex)
+        {
+            // This runs several times a second, so only log the first of a
+            // run of failures (e.g. the emulator was closed).
+            if (!_chestErrorLogged)
+            {
+                _chestErrorLogged = true;
+                LogException("UpdateChests", ex);
+            }
+        }
+        finally
+        {
+            _chestTimer.Start();
+        }
+    }
+
+    // Lets a chest send its check without its item being picked up. The
+    // game has one flag per chest, which means "item taken". Normally, with
+    // a full inventory, the lid closes again and that flag stays unset, so
+    // no check is sent. Instead:
+    //  - the "inventory full" state skips closing the lid;
+    //  - an opened chest whose flag is unset is one whose item was left
+    //    behind: send its check here, and clear the slot's "opened" byte so
+    //    the chest can be used again;
+    //  - the lid angle is separate, so any chest that was checked but still
+    //    holds its item is kept half open, including after a map load (which
+    //    closes it). The game's opening animation continues from there.
+    // Picking the item up sets the flag as usual: the lid is then fully open
+    // and the chest is empty.
+    private void UpdateChests()
+    {
+        // A reset or savestate load undoes this, so check it every time. Only
+        // known values are replaced, so nothing happens until the game has
+        // loaded or on an unrecognised version.
+        var fullState = Memory.ReadInt(Addresses.ChestInventoryFullState);
+        if (fullState == Addresses.ChestCloseLidCode || fullState == Addresses.ChestMarkTakenCode)
+        {
+            Memory.Write(Addresses.ChestInventoryFullState, Addresses.ChestFinishCode);
+            Log.Debug("Chests now stay open when the inventory is full");
+        }
+        else if (fullState != Addresses.ChestFinishCode)
+        {
+            return;
+        }
+
+        // Leave the chests alone while one is being used: the "taken" flag is
+        // only settled once the interaction is over.
+        if (!Helpers.IsInGame() || Memory.ReadByte(Addresses.PlayerActionMode) == Addresses.PlayerActionChest)
+        {
+            return;
+        }
+
+        var slots = Memory.ReadByteArray(Addresses.ChestSlots, Addresses.ChestSlotCount * Addresses.ChestSlotSize);
+        for (var i = 0; i < Addresses.ChestSlotCount; i++)
+        {
+            var offset = i * Addresses.ChestSlotSize;
+            var trigger = BitConverter.ToUInt16(slots, offset + Addresses.ChestTrigger);
+            if (slots[offset + Addresses.ChestItem] == 0xFF || !_chestLocationIds.TryGetValue(trigger, out var locationId))
+            {
+                continue;
+            }
+            var taken = (Memory.ReadByte(Addresses.TriggerStartAddress + (ulong)(trigger / 8)) & (1 << (trigger % 8))) != 0;
+            if (taken)
+            {
+                continue;
+            }
+
+            var slotAddress = Addresses.ChestSlots + (ulong)offset;
+            if (slots[offset + Addresses.ChestIsOpened] != 0)
+            {
+                Client.CurrentSession.Locations.CompleteLocationChecks(locationId);
+                _openedChestLocationIds.Add(locationId);
+                Memory.WriteByte(slotAddress + Addresses.ChestIsOpened, 0);
+                Memory.Write(slotAddress + Addresses.ChestLidAngle, Addresses.ChestLidHalfOpenAngle);
+                Log.Debug($"Chest {locationId} opened, item left behind");
+            }
+            else if (BitConverter.ToInt32(slots, offset + Addresses.ChestLidAngle) != Addresses.ChestLidHalfOpenAngle
+                && (_openedChestLocationIds.Contains(locationId)
+                    || Client.CurrentSession.Locations.AllLocationsChecked.Contains(locationId)))
+            {
+                Memory.Write(slotAddress + Addresses.ChestLidAngle, Addresses.ChestLidHalfOpenAngle);
+            }
+        }
+    }
+
     private void EnsureWildDigimonChecks()
     {
         // Deliberately NOT handed to MonitorLocationsAsync: two Wild Digimon
@@ -882,6 +983,7 @@ public partial class App : Application
     }
     public async Task Connect(ConnectClickedEventArgs args)
     {
+        _chestTimer.Stop();
         if (Client != null)
         {
             Client.Connected -= OnConnected;
@@ -930,6 +1032,10 @@ public partial class App : Application
         // just ignores it), so starting empty each connect is safe.
         _completedProsperityLocationIds.Clear();
         _completedWildDigimonLocationIds.Clear();
+        _openedChestLocationIds.Clear();
+        _chestLocationIds = Helpers.GetChests().Cast<Location>().ToDictionary(
+            x => (int)(x.Address - Addresses.TriggerStartAddress) * 8 + x.AddressBit,
+            x => (long)x.Id);
 
         Helpers.DigimonTechniques = ReadTechniques();
 
@@ -976,6 +1082,7 @@ public partial class App : Application
             Log.Debug($"Map Changed: {Client.GPSHandler.Region}: {e.NewMapName}");
         };
         _timer1.Start();
+        _chestTimer.Start();
         Log.Information("Timer started");
         if (Client.Options != null)
         {
